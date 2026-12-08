@@ -1778,27 +1778,70 @@
       return Date.now() + firebaseServerOffset;
     }
 
+    function computeEffectiveEndMs(s) {
+      const startMs = parseIso(s.start_time_iso);
+      const endMs = parseIso(s.end_time_iso);
+      const plannedMin = toNumber(s.planned_duration_minutes, 0);
+      const bonusMin = toNumber(s.bonus_minutes, 0);
+      const pausedSec = Math.max(
+        0,
+        toNumber(s.paused_total_seconds != null ? s.paused_total_seconds : s.pausedTotalSeconds, 0)
+      );
+      if (startMs !== null && plannedMin > 0) {
+        return startMs + ((plannedMin + bonusMin) * 60 + pausedSec) * 1000;
+      }
+      if (endMs !== null) {
+        return endMs + (s.end_time_includes_pause ? 0 : pausedSec * 1000);
+      }
+      return null;
+    }
+
     // ── 4. NORMALISASI STATE DARI FIREBASE (KOMPATIBEL SMART TV - TANPA '??') ──
     function normalizeState(raw) {
       const s = raw && typeof raw === 'object' ? raw : {};
       let isRunning = Boolean(s.running === true || s.status === 'inUse' || s.status === 'active');
       let mode = String(s.mode != null ? s.mode : 'STANDBY');
       const isPaket = mode.toUpperCase() === 'PAKET' || Boolean(s.end_time_iso);
+      const isPaused = Boolean(s.is_paused || s.status === 'paused');
+      const pausedAt = String(s.paused_at != null ? s.paused_at : (s.pausedAt != null ? s.pausedAt : ''));
+      const pausedTotalSeconds = Math.max(
+        0,
+        toNumber(s.paused_total_seconds != null ? s.paused_total_seconds : s.pausedTotalSeconds, 0)
+      );
+      const plannedDurationMinutes = Math.max(0, toNumber(s.planned_duration_minutes, 0));
+      const bonusMinutes = Math.max(0, toNumber(s.bonus_minutes, 0));
+      const endTimeIncludesPause = Boolean(s.end_time_includes_pause);
+      const effectiveEndMs = computeEffectiveEndMs(s);
+      const effectiveEndIso = effectiveEndMs !== null
+        ? new Date(effectiveEndMs).toISOString()
+        : String(s.end_time_iso != null ? s.end_time_iso : '');
 
       // ── AUTO-RESET KEDALUWARSA / TAGIHAN PENDING ──
       // Jika waktu paket sudah habis lebih dari 3 menit (180.000 ms),
       // otomatis anggap stasiun telah selesai & dialihkan ke tagihan pending (kembalikan ke STANDBY).
-      if (isRunning && isPaket && s.end_time_iso) {
-        const endMs = parseIso(s.end_time_iso);
-        if (endMs !== null && (getEffectiveNow() - endMs) > (3 * 60 * 1000)) {
+      if (!isPaused && isRunning && isPaket && effectiveEndMs !== null) {
+        if ((getEffectiveNow() - effectiveEndMs) > (3 * 60 * 1000)) {
           isRunning = false;
           mode = 'STANDBY';
         }
       }
 
+      const refNow = isPaused ? (parseIso(pausedAt) || getEffectiveNow()) : getEffectiveNow();
+      const isTimeUp = isPaket && effectiveEndMs !== null
+        ? (!isPaused && refNow >= effectiveEndMs)
+        : Boolean(s.is_time_up);
+
       return {
         running: isRunning,
         mode: mode,
+        is_paused: isPaused,
+        paused_at: pausedAt,
+        paused_total_seconds: pausedTotalSeconds,
+        planned_duration_minutes: plannedDurationMinutes,
+        bonus_minutes: bonusMinutes,
+        end_time_includes_pause: endTimeIncludesPause,
+        effective_end_ms: effectiveEndMs,
+        effective_end_iso: effectiveEndIso,
         paket_nama: String(s.paket_nama != null ? s.paket_nama : ''),
         paket_harga: toNumber(s.paket_harga),
         total_sementara: toNumber(s.total_sementara),
@@ -1806,7 +1849,7 @@
         end_time_iso: String(s.end_time_iso != null ? s.end_time_iso : ''),
         status_bayar: String(s.status_bayar != null ? s.status_bayar : 'TERSEDIA'),
         is_paid: Boolean(s.bayar_dimuka || s.status_bayar === 'LUNAS' || s.is_paid),
-        is_time_up: Boolean(s.is_time_up),
+        is_time_up: isTimeUp,
         tarif_30: toNumber(s.tarif_30, 5000),
         tarif_60: toNumber(s.tarif_60, 10000),
         toleransi_tipe: String(s.toleransi_tipe != null ? s.toleransi_tipe : 'akhir'),
@@ -2005,8 +2048,11 @@
       if (!isRunning) return;
 
       // 2. Mode Badge
-      if (fields.includes('mode') || fields.includes('paket_nama') || fields.includes('is_time_up') || !prev) {
-        if (next.is_time_up) {
+      if (fields.includes('mode') || fields.includes('paket_nama') || fields.includes('is_time_up') || fields.includes('is_paused') || !prev) {
+        if (next.is_paused) {
+          dom.modeBadge.className = 'session-mode-badge mode-bebas';
+          dom.modeBadge.textContent = 'DIJEDA';
+        } else if (next.is_time_up) {
           dom.modeBadge.className = 'session-mode-badge mode-timeup';
           dom.modeBadge.textContent = 'WAKTU HABIS';
         } else if (isPaket) {
@@ -2070,8 +2116,13 @@
       if (fields.includes('start_time_iso') || !prev) {
         dom.metaStart.textContent = formatJam(next.start_time_iso);
       }
-      if (fields.includes('end_time_iso') || fields.includes('mode') || !prev) {
-        dom.metaEnd.textContent = isPaket && next.end_time_iso ? formatJam(next.end_time_iso) : 'Berjalan...';
+      if (fields.includes('end_time_iso') || fields.includes('effective_end_iso') || fields.includes('paused_total_seconds') || fields.includes('is_paused') || fields.includes('mode') || !prev) {
+        if (next.is_paused) {
+          dom.metaEnd.textContent = 'Dijeda...';
+        } else {
+          const endIsoDisplay = next.effective_end_iso || next.end_time_iso;
+          dom.metaEnd.textContent = isPaket && endIsoDisplay ? formatJam(endIsoDisplay) : 'Berjalan...';
+        }
       }
 
       // 6. Badge Biaya Tambahan (>3 Pemain / Stik Tambahan)
@@ -2097,7 +2148,9 @@
       }
 
       // 7. Label Timer
-      if (isPaket) {
+      if (next.is_paused) {
+        dom.timerLbl.textContent = 'WAKTU DIJEDA';
+      } else if (isPaket) {
         dom.timerLbl.textContent = 'SISA WAKTU';
       } else {
         dom.timerLbl.textContent = 'DURASI BERJALAN';
@@ -2113,14 +2166,15 @@
       if (!dom || !state.running) return;
 
       const isPaket = Boolean(state.mode === 'PAKET' || state.end_time_iso);
+      const refNow = state.is_paused ? (parseIso(state.paused_at) || now) : now;
       let nextText = '00:00:00';
 
       if (isPaket) {
-        const endMs = parseIso(state.end_time_iso);
+        const endMs = state.effective_end_ms != null ? state.effective_end_ms : parseIso(state.end_time_iso);
         if (endMs !== null) {
-          const diffSec = Math.floor((endMs - now) / 1000);
+          const diffSec = Math.floor((endMs - refNow) / 1000);
           // Jika waktu habis sudah lewat lebih dari 3 menit (180 dtk), otomatis reset ke STANDBY
-          if (diffSec <= -180) {
+          if (!state.is_paused && diffSec <= -180) {
             state.running = false;
             state.mode = 'STANDBY';
             dom.card.className = 'station-card idle';
@@ -2137,7 +2191,9 @@
 
           const remainingSec = Math.max(0, diffSec);
           nextText = formatDurasi(remainingSec);
-          if (remainingSec <= 0 && !dom.card.classList.contains('timeup')) {
+          if (remainingSec > 0 && dom.card.classList.contains('timeup')) {
+            dom.card.classList.remove('timeup');
+          } else if (remainingSec <= 0 && !state.is_paused && !dom.card.classList.contains('timeup')) {
             dom.card.classList.add('timeup');
             dom.modeBadge.className = 'session-mode-badge mode-timeup';
             dom.modeBadge.textContent = 'WAKTU HABIS';
@@ -2146,7 +2202,7 @@
       } else {
         const startMs = parseIso(state.start_time_iso);
         if (startMs !== null) {
-          const elapsedSec = Math.max(0, Math.floor((now - startMs) / 1000));
+          const elapsedSec = Math.max(0, Math.floor((refNow - startMs) / 1000) - (state.paused_total_seconds || 0));
           nextText = formatDurasi(elapsedSec);
 
           // Update kalkulasi live billing lokal jika belum checkout
